@@ -2267,37 +2267,80 @@ def moe_wna16_marlin_gemm(
     thread_n: int = -1,
     blocks_per_sm: int = -1,
 ) -> torch.Tensor:
-    return torch.ops._moe_C.moe_wna16_marlin_gemm(
-        input,
-        output,
-        b_qweight,
-        b_bias,
-        b_scales,
-        a_scales,
-        global_scale,
-        b_qzeros,
-        g_idx,
-        perm,
-        workspace,
-        sorted_token_ids,
-        expert_ids,
-        num_tokens_past_padded,
-        topk_weights,
-        moe_block_size,
-        top_k,
-        mul_topk_weights,
-        b_q_type.id,
-        size_m,
-        size_n,
-        size_k,
-        is_k_full,
-        use_atomic_add,
-        use_fp32_reduce,
-        is_zp_float,
-        thread_k,
-        thread_n,
-        blocks_per_sm,
-    )
+    # NOTE: Some builds of the `_moe_C::moe_wna16_marlin_gemm` op expose a
+    # 29-arg schema (no `is_ep` flag). Newer Python wrappers may pass an extra
+    # `is_ep` argument, which will raise:
+    #   "expected at most 29 argument(s) but received 30"
+    # To maximize compatibility with precompiled extensions, we fall back to
+    # the 29-arg call when needed.
+    try:
+        return torch.ops._moe_C.moe_wna16_marlin_gemm(
+            input,
+            output,
+            b_qweight,
+            b_bias,
+            b_scales,
+            a_scales,
+            global_scale,
+            b_qzeros,
+            g_idx,
+            perm,
+            workspace,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_past_padded,
+            topk_weights,
+            moe_block_size,
+            top_k,
+            mul_topk_weights,
+                b_q_type.id,
+            size_m,
+            size_n,
+            size_k,
+            is_k_full,
+            use_atomic_add,
+            use_fp32_reduce,
+            is_zp_float,
+            thread_k,
+            thread_n,
+            blocks_per_sm,
+        )
+    except RuntimeError as e:
+        msg = str(e)
+        if "expected at most 29 argument" not in msg or "received 30" not in msg:
+            raise
+        # Fallback: schema without `is_ep`.
+        return torch.ops._moe_C.moe_wna16_marlin_gemm(
+            input,
+            output,
+            b_qweight,
+            b_bias,
+            b_scales,
+            a_scales,
+            global_scale,
+            b_qzeros,
+            g_idx,
+            perm,
+            workspace,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_past_padded,
+            topk_weights,
+            moe_block_size,
+            top_k,
+            mul_topk_weights,
+            b_q_type.id,
+            size_m,
+            size_n,
+            size_k,
+            is_k_full,
+            use_atomic_add,
+            use_fp32_reduce,
+            is_zp_float,
+            thread_k,
+            thread_n,
+            blocks_per_sm,
+        )
 
 
 if hasattr(torch.ops, "_moe_C") and hasattr(torch.ops._moe_C, "marlin_gemm_moe"):

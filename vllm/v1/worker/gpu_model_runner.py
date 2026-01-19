@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import os
 import time
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
@@ -3273,28 +3274,70 @@ class GPUModelRunner(
             # Mark KV scales as calculated after the first forward pass
             self.calculate_kv_scales = False
 
+        moe_mask_enabled = bool(os.environ.get("VLLM_MOE_STATS_DIR"))
+        if moe_mask_enabled:
+            try:
+                from vllm import moe_stats
+
+                # Build a per-token decode mask aligned to the token packing in
+                # `_prepare_inputs` (req-major, then increasing positions).
+                req_indices = np.repeat(
+                    self.arange_np[:num_reqs], num_scheduled_tokens_np
+                )
+                positions_np_view = self.positions.np[:num_tokens_unpadded]
+                prompt_tokens_per_token = self.input_batch.num_prompt_tokens[req_indices]
+                decode_unpadded = positions_np_view >= prompt_tokens_per_token
+
+                # If the forward pads to `num_tokens_padded` (e.g., CUDA graphs),
+                # extend the mask so it is always at least as long as the token
+                # dimension seen by MoE routing hooks.
+                if num_tokens_padded > num_tokens_unpadded:
+                    token_is_decode = np.zeros((num_tokens_padded,), dtype=np.bool_)
+                    token_is_decode[:num_tokens_unpadded] = decode_unpadded
+                else:
+                    token_is_decode = decode_unpadded
+
+                moe_stats.set_token_phase_mask(token_is_decode)
+            except Exception:
+                # Best-effort: never break execution due to stats.
+                try:
+                    from vllm import moe_stats
+
+                    moe_stats.debug_mark_set_mask_failed(stage=10)
+                except Exception:
+                    pass
+
         # Run the model.
         # Use persistent buffers for CUDA graphs.
-        with (
-            set_forward_context(
-                attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens_padded,
-                num_tokens_across_dp=num_tokens_across_dp,
-                cudagraph_runtime_mode=cudagraph_mode,
-                batch_descriptor=batch_desc,
-                ubatch_slices=ubatch_slices_padded,
-            ),
-            record_function_or_nullcontext("gpu_model_runner: forward"),
-            self.maybe_get_kv_connector_output(scheduler_output) as kv_connector_output,
-        ):
-            model_output = self._model_forward(
-                input_ids=input_ids,
-                positions=positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                **model_kwargs,
-            )
+        try:
+            with (
+                set_forward_context(
+                    attn_metadata,
+                    self.vllm_config,
+                    num_tokens=num_tokens_padded,
+                    num_tokens_across_dp=num_tokens_across_dp,
+                    cudagraph_runtime_mode=cudagraph_mode,
+                    batch_descriptor=batch_desc,
+                    ubatch_slices=ubatch_slices_padded,
+                ),
+                record_function_or_nullcontext("gpu_model_runner: forward"),
+                self.maybe_get_kv_connector_output(scheduler_output) as kv_connector_output,
+            ):
+                model_output = self._model_forward(
+                    input_ids=input_ids,
+                    positions=positions,
+                    intermediate_tensors=intermediate_tensors,
+                    inputs_embeds=inputs_embeds,
+                    **model_kwargs,
+                )
+        finally:
+            if moe_mask_enabled:
+                try:
+                    from vllm import moe_stats
+
+                    moe_stats.set_token_phase_mask(None)
+                except Exception:
+                    pass
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
@@ -4458,13 +4501,26 @@ class GPUModelRunner(
                     ubatch_slices=ubatch_slices_padded,
                 ),
             ):
-                outputs = self.model(
-                    input_ids=input_ids,
-                    positions=positions,
-                    intermediate_tensors=intermediate_tensors,
-                    inputs_embeds=inputs_embeds,
-                    **model_kwargs,
-                )
+                try:
+                    if os.environ.get("VLLM_MOE_STATS_DIR"):
+                        from vllm import moe_stats
+
+                        moe_stats.pause()
+                    outputs = self.model(
+                        input_ids=input_ids,
+                        positions=positions,
+                        intermediate_tensors=intermediate_tensors,
+                        inputs_embeds=inputs_embeds,
+                        **model_kwargs,
+                    )
+                finally:
+                    try:
+                        if os.environ.get("VLLM_MOE_STATS_DIR"):
+                            from vllm import moe_stats
+
+                            moe_stats.resume()
+                    except Exception:
+                        pass
 
             if self.use_aux_hidden_state_outputs:
                 hidden_states, _ = outputs

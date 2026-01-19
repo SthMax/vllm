@@ -930,6 +930,20 @@ class Worker(WorkerBase):
         )
 
     def shutdown(self) -> None:
+        # Flush MoE routing stats before tearing down the worker.
+        # Rationale: in some shutdown paths the executor terminates workers
+        # quickly, and relying solely on Python atexit handlers can drop the
+        # partial .npz outputs.
+        try:
+            import os
+
+            if os.environ.get("VLLM_MOE_STATS_DIR"):
+                from vllm import moe_stats
+
+                moe_stats.flush(reason="worker_shutdown")
+        except Exception:
+            pass
+
         if runner := getattr(self, "model_runner", None):
             runner.ensure_kv_transfer_shutdown()
         if self.profiler is not None:

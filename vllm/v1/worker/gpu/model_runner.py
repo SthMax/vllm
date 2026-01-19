@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
+import os
 import time
 from copy import deepcopy
 from typing import Any
@@ -924,9 +925,64 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             # Run CUDA graph.
             # NOTE(woosuk): Here, we don't need to pass the input tensors,
             # because they are already copied to the CUDA graph input buffers.
+            #
+            # Optional (Experiment E1.1): mark prefill vs decode per token for
+            # MoE routing stats.
+            #
+            # Why a mask instead of a single phase flag?
+            # In v1 scheduling, a single forward can mix decode tokens
+            # (requests with num_scheduled_tokens==1) and prefill tokens
+            # (requests with num_scheduled_tokens>1). We therefore provide a
+            # per-token mask so the stats collector can split counts correctly.
+            #
+            # Performance: this is gated by VLLM_MOE_STATS_DIR and the loop is
+            # over num_reqs (typically small). It should be negligible compared
+            # to the model forward.
+            if os.environ.get("VLLM_MOE_STATS_DIR"):
+                try:
+                    from vllm import moe_stats as _moe_stats
+
+                    mask = torch.zeros(
+                        int(input_batch.num_tokens_after_padding),
+                        dtype=torch.bool,
+                        device=input_batch.input_ids.device,
+                    )
+                    # Decode requests are those that have finished prefill
+                    # (computed_prefill == prefill_len). This is a stable signal
+                    # even when speculative decoding schedules >1 tokens.
+                    computed_prefill = self.req_states.num_computed_prefill_tokens[
+                        input_batch.idx_mapping_np
+                    ]
+                    prefill_len = self.req_states.prefill_len.np[
+                        input_batch.idx_mapping_np
+                    ]
+                    is_decode_req = computed_prefill >= prefill_len
+                    for i, is_decode in enumerate(is_decode_req):
+                        if not bool(is_decode):
+                            continue
+                        s = int(input_batch.query_start_loc_np[i])
+                        e = int(input_batch.query_start_loc_np[i + 1])
+                        if 0 <= s < e <= mask.numel():
+                            mask[s:e] = True
+                    _moe_stats.set_token_phase_mask(mask)
+                except Exception:
+                    try:
+                        from vllm import moe_stats as _moe_stats
+
+                        _moe_stats.debug_mark_set_mask_failed(stage=10)
+                    except Exception:
+                        pass
+                    pass
             hidden_states = self.cudagraph_manager.run(
                 input_batch.num_tokens_after_padding
             )
+            if os.environ.get("VLLM_MOE_STATS_DIR"):
+                try:
+                    from vllm import moe_stats as _moe_stats
+
+                    _moe_stats.set_token_phase_mask(None)
+                except Exception:
+                    pass
         else:
             # Run PyTorch model in eager mode.
             # TODO(woosuk): Support piecewise CUDA graph.
@@ -941,10 +997,63 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                 cudagraph_runtime_mode=cudagraph_mode,
                 num_tokens_across_dp=num_tokens_across_dp,
             ):
+                # Optional (Experiment E1.1): mark prefill vs decode per token
+                # for MoE routing stats.
+                #
+                # In v1 scheduling, a single forward can mix decode tokens
+                # (requests with num_scheduled_tokens==1) and prefill tokens
+                # (requests with num_scheduled_tokens>1). We provide a per-token
+                # mask so the stats collector can split counts correctly.
+                #
+                # Performance: gated by VLLM_MOE_STATS_DIR; the per-request loop
+                # should be negligible compared to the model forward.
+                if os.environ.get("VLLM_MOE_STATS_DIR"):
+                    try:
+                        from vllm import moe_stats as _moe_stats
+
+                        mask = torch.zeros(
+                            int(input_batch.num_tokens_after_padding),
+                            dtype=torch.bool,
+                            device=input_batch.input_ids.device,
+                        )
+                        # Decode requests are those that have finished prefill
+                        # (computed_prefill == prefill_len). This is a stable
+                        # signal even when speculative decoding schedules >1
+                        # tokens.
+                        computed_prefill = self.req_states.num_computed_prefill_tokens[
+                            input_batch.idx_mapping_np
+                        ]
+                        prefill_len = self.req_states.prefill_len.np[
+                            input_batch.idx_mapping_np
+                        ]
+                        is_decode_req = computed_prefill >= prefill_len
+                        for i, is_decode in enumerate(is_decode_req):
+                            if not bool(is_decode):
+                                continue
+                            s = int(input_batch.query_start_loc_np[i])
+                            e = int(input_batch.query_start_loc_np[i + 1])
+                            if 0 <= s < e <= mask.numel():
+                                mask[s:e] = True
+                        _moe_stats.set_token_phase_mask(mask)
+                    except Exception:
+                        try:
+                            from vllm import moe_stats as _moe_stats
+
+                            _moe_stats.debug_mark_set_mask_failed(stage=20)
+                        except Exception:
+                            pass
+                        pass
                 hidden_states = self.model(
                     input_ids=input_batch.input_ids,
                     positions=positions,
                 )
+                if os.environ.get("VLLM_MOE_STATS_DIR"):
+                    try:
+                        from vllm import moe_stats as _moe_stats
+
+                        _moe_stats.set_token_phase_mask(None)
+                    except Exception:
+                        pass
 
         self.execute_model_state = hidden_states, input_batch, sampling_metadata
         return None

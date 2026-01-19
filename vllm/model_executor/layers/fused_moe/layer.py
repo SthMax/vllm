@@ -1672,7 +1672,37 @@ class FusedMoE(CustomOp):
                     topk_ids=topk_ids,
                 )
 
-        return topk_weights, topk_ids
+        if (
+            self.zero_expert_num is not None
+            and self.zero_expert_num > 0
+            and self.zero_expert_type is not None
+            and self.global_num_experts is not None
+        ):
+            zero_expert_result = zero_experts_compute_triton(
+                expert_indices=topk_ids,
+                expert_scales=topk_weights,
+                num_experts=self.global_num_experts,
+                zero_expert_type=self.zero_expert_type,
+                hidden_states=hidden_states,
+            )
+        else:
+            zero_expert_result = None
+
+        # Optional: record routing statistics for Experiment E1.1.
+        # This is gated by env vars in vllm.moe_stats and should not affect
+        # performance when disabled.
+        try:
+            from vllm.moe_stats import record_topk
+
+            record_topk(
+                layer_name=self.layer_name,
+                topk_ids=topk_ids,
+                num_experts=int(router_logits.shape[-1]),
+                k_experts=int(self.top_k),
+            )
+        except Exception:
+            pass
+        return topk_weights, topk_ids, zero_expert_result
 
     def must_reduce_shared_expert_outputs(self) -> bool:
         """
@@ -2143,6 +2173,14 @@ def moe_forward_shared(
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
     assert self.shared_experts is not None
+
+    # Optional: record shared-expert counts separately.
+    try:
+        from vllm.moe_stats import record_shared
+
+        record_shared(layer_name=layer_name, num_tokens=int(hidden_states.size(0)))
+    except Exception:
+        pass
     return self.forward_impl(hidden_states, router_logits)
 
 
