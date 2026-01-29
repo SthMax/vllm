@@ -194,17 +194,20 @@ class PriceMoERouter:
         )
         
         # Step 4: Compute weights
+        # IMPORTANT: topk_weights MUST be float32 for Marlin kernel compatibility
         if self.use_original_weights:
             # Use original logits for weight normalization (recommended for quality)
             original_scores = torch.gather(router_logits, dim=1, index=topk_ids)
             if self.renormalize:
-                topk_weights = torch.softmax(original_scores, dim=-1)
+                topk_weights = torch.softmax(original_scores.float(), dim=-1)
             else:
-                topk_weights = original_scores
+                topk_weights = original_scores.float()
         else:
             # Use adjusted logits for weights (more aggressive load balancing)
             if self.renormalize:
-                topk_weights = torch.softmax(topk_weights, dim=-1)
+                topk_weights = torch.softmax(topk_weights.float(), dim=-1)
+            else:
+                topk_weights = topk_weights.float()
         
         # Step 5: Update expert load (EMA)
         # This must be done on GPU without CPU synchronization

@@ -680,6 +680,22 @@ class FusedMoE(CustomOp):
 
         self.router = FusedMoERouterImpl(self)
 
+        # E1.3: Initialize PriceMoE or VariableK router if enabled
+        self._price_moe_router = None
+        try:
+            from vllm.model_executor.layers.fused_moe.price_moe_router import (
+                get_or_create_router,
+            )
+            self._price_moe_router = get_or_create_router(
+                layer_name=prefix or f"moe_layer_{id(self)}",
+                global_num_experts=self.global_num_experts,
+                top_k=self.top_k,
+                renormalize=self.renormalize,
+            )
+        except Exception:
+            # PriceMoE not enabled or import failed - use standard routing
+            pass
+
     # Note: maybe_init_modular_kernel should only be called by
     # prepare_communication_buffer_for_model.
     # This is called after all weight loading and post-processing, so it
@@ -1613,6 +1629,13 @@ class FusedMoE(CustomOp):
                 indices_type=indices_type,
             )
 
+        # E1.3: Check if PriceMoE or VariableK routing is enabled
+        elif self._price_moe_router is not None:
+            topk_weights, topk_ids = self._price_moe_router.select_experts(
+                hidden_states=hidden_states,
+                router_logits=router_logits,
+            )
+
         # DeepSeekv2 uses grouped_top_k
         elif self.use_grouped_topk and valid_grouping():
             assert self._grouped_topk_impl is not None
@@ -1672,22 +1695,6 @@ class FusedMoE(CustomOp):
                     topk_ids=topk_ids,
                 )
 
-        if (
-            self.zero_expert_num is not None
-            and self.zero_expert_num > 0
-            and self.zero_expert_type is not None
-            and self.global_num_experts is not None
-        ):
-            zero_expert_result = zero_experts_compute_triton(
-                expert_indices=topk_ids,
-                expert_scales=topk_weights,
-                num_experts=self.global_num_experts,
-                zero_expert_type=self.zero_expert_type,
-                hidden_states=hidden_states,
-            )
-        else:
-            zero_expert_result = None
-
         # Optional: record routing statistics for Experiment E1.1.
         # This is gated by env vars in vllm.moe_stats and should not affect
         # performance when disabled.
@@ -1702,7 +1709,8 @@ class FusedMoE(CustomOp):
             )
         except Exception:
             pass
-        return topk_weights, topk_ids, zero_expert_result
+
+        return topk_weights, topk_ids
 
     def must_reduce_shared_expert_outputs(self) -> bool:
         """

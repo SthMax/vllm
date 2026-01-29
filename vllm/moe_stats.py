@@ -578,3 +578,57 @@ def flush(reason: str | None = None) -> None:
             )
     except Exception:
         pass
+
+
+# ============================================================
+# E1.3 additions: In-memory stats API for experiment runner
+# ============================================================
+
+def clear() -> None:
+    """Clear all collected statistics. Useful for per-domain collection in E1.3."""
+    global _layers, _layer_index, _shared_counts, _shared_counts_prefill, _shared_counts_decode
+    global _dbg_set_mask_calls, _dbg_set_mask_clears, _dbg_set_mask_failures, _dbg_set_mask_last_stage
+    global _runtime_enabled
+    
+    with _lock:
+        _layers.clear()
+        _layer_index.clear()
+        _shared_counts.clear()
+        _shared_counts_prefill.clear()
+        _shared_counts_decode.clear()
+    
+    _dbg_set_mask_calls = 0
+    _dbg_set_mask_clears = 0
+    _dbg_set_mask_failures = 0
+    _dbg_set_mask_last_stage = 0
+
+
+def get_stats() -> dict:
+    """Get current statistics as a dictionary. Useful for in-memory analysis in E1.3.
+    
+    Returns:
+        Dictionary with:
+        - layer_names: list of layer names
+        - expert_counts: [L, E] matrix of topk counts per layer/expert
+        - tokens_processed: list of token counts per layer
+        - k_experts: number of experts selected per token
+        - num_experts: total number of experts
+    """
+    with _lock:
+        if not _layers:
+            return {}
+        
+        valid_layers = [l for l in _layers if l.num_experts > 0 and l.k_experts >= 0]
+        if not valid_layers:
+            return {}
+        
+        # Build expert_counts matrix [L, E]
+        expert_counts = np.stack([l.cnt_topk for l in valid_layers], axis=0)
+        
+        return {
+            "layer_names": [l.layer_name for l in valid_layers],
+            "expert_counts": expert_counts.tolist(),
+            "tokens_processed": [l.tokens_processed for l in valid_layers],
+            "k_experts": valid_layers[0].k_experts,
+            "num_experts": valid_layers[0].num_experts,
+        }
