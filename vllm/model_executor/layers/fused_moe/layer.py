@@ -1618,6 +1618,22 @@ class FusedMoE(CustomOp):
 
         indices_type = self.quant_method.topk_indices_dtype
 
+        # --- PriceMoE: bake bias into raw logits (zero-cost when α=0) ---
+        # When α>0, adds −α·q_e to logits so the fused CUDA kernel computes
+        # softmax(logit − α·q) + topk in a single HBM pass.
+        # When α=0, get_expert_load_bias returns None → logits untouched.
+        price_moe_top_k = self.top_k
+        if self._price_moe_router is not None:
+            bias = self._price_moe_router.get_expert_load_bias(
+                router_logits.device
+            )
+            # VariableKRouter (or PriceMoE) may override top_k
+            price_moe_top_k = getattr(
+                self._price_moe_router, 'top_k', self.top_k
+            )
+            if bias is not None:
+                router_logits = router_logits + bias.unsqueeze(0)
+
         # Check if we should use a routing simulation strategy
         routing_strategy = envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
         if routing_strategy != "":
@@ -1627,13 +1643,6 @@ class FusedMoE(CustomOp):
                 strategy_name=routing_strategy,
                 top_k=self.top_k,
                 indices_type=indices_type,
-            )
-
-        # E1.3: Check if PriceMoE or VariableK routing is enabled
-        elif self._price_moe_router is not None:
-            topk_weights, topk_ids = self._price_moe_router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
             )
 
         # DeepSeekv2 uses grouped_top_k
@@ -1658,7 +1667,7 @@ class FusedMoE(CustomOp):
             topk_weights, topk_ids, token_expert_indices = fused_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
-                topk=self.top_k,
+                topk=price_moe_top_k,
                 renormalize=self.renormalize,
                 indices_type=indices_type,
             )
@@ -1682,6 +1691,10 @@ class FusedMoE(CustomOp):
             topk_ids = topk_ids.to(dtype=indices_type)
 
         assert topk_ids.dtype == indices_type or indices_type is None
+
+        # E1.3: Update PriceMoE queue with the selected expert ids
+        if self._price_moe_router is not None:
+            self._price_moe_router.update_queue(topk_ids)
 
         if (
             self.vllm_config.model_config is not None

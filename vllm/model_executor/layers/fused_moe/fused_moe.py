@@ -1398,6 +1398,45 @@ def fused_topk_bias(
     return topk_weights.to(torch.float32), topk_indices.to(torch.int32)
 
 
+def fused_topk_price(
+    hidden_states: torch.Tensor,
+    gating_output: torch.Tensor,
+    expert_load_bias: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+):
+    """PriceMoE-aware top-k selection following the ``fused_topk_bias`` pattern.
+
+    The approach mirrors ``fused_topk_bias`` (used by DeepSeek-V2/V3):
+      1. Compute softmax scores once.
+      2. Add the *pre-scaled* bias (``−α·q_e``) to the scores for expert
+         *selection*.
+      3. Gather the *original* (unbiased) softmax scores at the selected
+         positions as the weights — this preserves output quality.
+
+    Args:
+        hidden_states: ``(T, D)`` — only used for shape/device.
+        gating_output: ``(T, E)`` — raw router logits.
+        expert_load_bias: ``(E,)`` float32 — ``−α·q_e`` (already scaled).
+        topk: number of experts per token.
+        renormalize: renormalise selected weights to sum to 1.
+
+    Returns:
+        ``(topk_weights, topk_indices)`` both ``(T, k)``.
+    """
+    scores = gating_output.softmax(dim=-1)
+    # Bias selection scores (bias is −α·q_e, so higher-loaded experts are
+    # penalised).
+    scores_for_choice = scores + expert_load_bias.unsqueeze(0)
+
+    topk_indices = torch.topk(scores_for_choice, k=topk, dim=-1)[1]
+    # Weights come from original (unbiased) scores — quality-preserving.
+    topk_weights = scores.gather(1, topk_indices)
+    if renormalize:
+        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    return topk_weights.to(torch.float32), topk_indices.to(torch.int32)
+
+
 # This is used by the Deepseek-V2 and Deepseek-V3 model
 @torch.compile(
     dynamic=True,
