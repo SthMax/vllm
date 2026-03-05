@@ -67,7 +67,8 @@ __device__ __forceinline__ float toFloat(T value) {
 // in the softmax kernel when we extend this module to support expert-choice routing.
 template <int TPB, typename InputType>
 __launch_bounds__(TPB) __global__
-    void moeSoftmax(const InputType* input, const bool* finished, float* output, const int num_cols)
+    void moeSoftmax(const InputType* input, const bool* finished, float* output, const int num_cols,
+                   const float* bias)
 {
     using BlockReduce = cub::BlockReduce<float, TPB>;
     __shared__ typename BlockReduce::TempStorage tmpStorage;
@@ -88,7 +89,8 @@ __launch_bounds__(TPB) __global__
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
-        const float val = toFloat(input[idx]);
+        float val = toFloat(input[idx]);
+        if (bias != nullptr) val += bias[ii];
         threadData = max(val, threadData);
     }
 
@@ -104,7 +106,8 @@ __launch_bounds__(TPB) __global__
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
-        const float val = toFloat(input[idx]);
+        float val = toFloat(input[idx]);
+        if (bias != nullptr) val += bias[ii];
         threadData += expf(val - float_max);
     }
 
@@ -119,7 +122,8 @@ __launch_bounds__(TPB) __global__
     for (int ii = threadIdx.x; ii < num_cols; ii += TPB)
     {
         const int idx = thread_row_offset + ii;
-        const float val = toFloat(input[idx]);
+        float val = toFloat(input[idx]);
+        if (bias != nullptr) val += bias[ii];
         const float softmax_val = expf(val - float_max) * normalizing_factor;
         output[idx] = softmax_val;
     }
@@ -228,7 +232,8 @@ __launch_bounds__(TPB) __global__ void moeTopK(
 template <int VPT, int NUM_EXPERTS, int WARPS_PER_CTA, int BYTES_PER_LDG, int WARP_SIZE_PARAM, typename IndType, typename InputType = float>
 __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
     void topkGatingSoftmax(const InputType* input, const bool* finished, float* output, const int num_rows, IndType* indices,
-        int* source_rows, const int k, const int start_expert, const int end_expert, const bool renormalize)
+        int* source_rows, const int k, const int start_expert, const int end_expert, const bool renormalize,
+        const float* bias)
 {
     static_assert(std::is_same_v<InputType, float> || std::is_same_v<InputType, __nv_bfloat16> ||
                       std::is_same_v<InputType, __half>,
@@ -349,6 +354,20 @@ __launch_bounds__(WARPS_PER_CTA* WARP_SIZE_PARAM) __global__
             for (int ii = 0; ii < LDG_PER_THREAD; ++ii) {
                 const __half* scalar_ptr = thread_read_ptr + ii * THREADS_PER_ROW;
                 row_chunk[ii] = __half2float(*scalar_ptr);
+            }
+        }
+    }
+
+    // Apply optional bias to logits before softmax (e.g. PriceMoE congestion penalty).
+    // bias is a small (NUM_EXPERTS,) vector that fits in L1; nullptr means no bias.
+    if (bias != nullptr) {
+        static constexpr int COLS_PER_GROUP_LDG_BIAS = ELTS_PER_LDG * THREADS_PER_ROW;
+        int col = first_elt_read_by_thread;
+#pragma unroll
+        for (int ldg = 0; ldg < LDG_PER_THREAD; ++ldg, col += COLS_PER_GROUP_LDG_BIAS) {
+#pragma unroll
+            for (int ii = 0; ii < ELTS_PER_LDG; ++ii) {
+                row_chunk[ldg * ELTS_PER_LDG + ii] += bias[col + ii];
             }
         }
     }
@@ -511,7 +530,7 @@ struct TopkConstants
 template <int EXPERTS, int WARPS_PER_TB, int WARP_SIZE_PARAM, int MAX_BYTES_PER_LDG, typename IndType, typename InputType>
 void topkGatingSoftmaxLauncherHelper(const InputType* input, const bool* finished, float* output, IndType* indices,
     int* source_row, const int num_rows, const int k, const int start_expert, const int end_expert, const bool renormalize,
-    cudaStream_t stream)
+    const float* bias, cudaStream_t stream)
 {
     static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
     using Constants = detail::TopkConstants<EXPERTS, BYTES_PER_LDG, WARP_SIZE_PARAM, InputType>;
@@ -522,7 +541,7 @@ void topkGatingSoftmaxLauncherHelper(const InputType* input, const bool* finishe
 
     dim3 block_dim(WARP_SIZE_PARAM, WARPS_PER_TB);
     topkGatingSoftmax<VPT, EXPERTS, WARPS_PER_TB, BYTES_PER_LDG, WARP_SIZE_PARAM, IndType, InputType><<<num_blocks, block_dim, 0, stream>>>(
-        input, finished, output, num_rows, indices, source_row, k, start_expert, end_expert, renormalize);
+        input, finished, output, num_rows, indices, source_row, k, start_expert, end_expert, renormalize, bias);
 }
 
 #ifndef USE_ROCM
@@ -531,17 +550,17 @@ void topkGatingSoftmaxLauncherHelper(const InputType* input, const bool* finishe
                   "Unsupported warp size. Only 32 is supported for CUDA");            \
     topkGatingSoftmaxLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, WARP_SIZE, MAX_BYTES>( \
         gating_output, nullptr, topk_weights, topk_indices, token_expert_indices,     \
-        num_tokens, topk, 0, num_experts, renormalize, stream);
+        num_tokens, topk, 0, num_experts, renormalize, bias_ptr, stream);
 #else
 #define LAUNCH_SOFTMAX(NUM_EXPERTS, WARPS_PER_TB, MAX_BYTES)                             \
     if (WARP_SIZE == 64) {                                                               \
         topkGatingSoftmaxLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 64, MAX_BYTES>(       \
             gating_output, nullptr, topk_weights, topk_indices, token_expert_indices,    \
-            num_tokens, topk, 0, num_experts, renormalize, stream);                      \
+            num_tokens, topk, 0, num_experts, renormalize, bias_ptr, stream);            \
     } else if (WARP_SIZE == 32) {                                                        \
         topkGatingSoftmaxLauncherHelper<NUM_EXPERTS, WARPS_PER_TB, 32, MAX_BYTES>(       \
             gating_output, nullptr, topk_weights, topk_indices, token_expert_indices,    \
-            num_tokens, topk, 0, num_experts, renormalize, stream);                      \
+            num_tokens, topk, 0, num_experts, renormalize, bias_ptr, stream);            \
     } else {                                                                             \
         assert(false && "Unsupported warp size. Only 32 and 64 are supported for ROCm"); \
     }
@@ -558,6 +577,7 @@ void topkGatingSoftmaxKernelLauncher(
     const int num_experts,
     const int topk,
     const bool renormalize,
+    const float* bias_ptr,
     cudaStream_t stream) {
     static constexpr int WARPS_PER_TB = 4;
     static constexpr int BYTES_PER_LDG_POWER_OF_2 = 16;
@@ -623,7 +643,7 @@ void topkGatingSoftmaxKernelLauncher(
                 "softmax_workspace must be provided for num_experts that are not a power of 2 or multiple of 64.");
             static constexpr int TPB = 256;
             moeSoftmax<TPB, InputType><<<num_tokens, TPB, 0, stream>>>(
-                gating_output, nullptr, softmax_workspace, num_experts);
+                gating_output, nullptr, softmax_workspace, num_experts, bias_ptr);
             moeTopK<TPB><<<num_tokens, TPB, 0, stream>>>(
                 softmax_workspace, nullptr, topk_weights, topk_indices, token_expert_indices,
                 num_experts, topk, 0, num_experts, renormalize);
@@ -642,7 +662,8 @@ void dispatch_topk_softmax_launch(
     torch::Tensor& topk_indices,
     torch::Tensor& token_expert_indices,
     torch::Tensor& softmax_workspace,
-    int num_tokens, int num_experts, int topk, bool renormalize, cudaStream_t stream)
+    int num_tokens, int num_experts, int topk, bool renormalize,
+    const float* bias_ptr, cudaStream_t stream)
 {
     if (topk_indices.scalar_type() == at::ScalarType::Int) {
         vllm::moe::topkGatingSoftmaxKernelLauncher<int, ComputeType>(
@@ -651,7 +672,7 @@ void dispatch_topk_softmax_launch(
             topk_indices.data_ptr<int>(),
             token_expert_indices.data_ptr<int>(),
             softmax_workspace.data_ptr<float>(),
-            num_tokens, num_experts, topk, renormalize, stream);
+            num_tokens, num_experts, topk, renormalize, bias_ptr, stream);
     } else if (topk_indices.scalar_type() == at::ScalarType::UInt32) {
         vllm::moe::topkGatingSoftmaxKernelLauncher<uint32_t, ComputeType>(
             reinterpret_cast<const ComputeType*>(gating_output.data_ptr()),
@@ -659,7 +680,7 @@ void dispatch_topk_softmax_launch(
             topk_indices.data_ptr<uint32_t>(),
             token_expert_indices.data_ptr<int>(),
             softmax_workspace.data_ptr<float>(),
-            num_tokens, num_experts, topk, renormalize, stream);
+            num_tokens, num_experts, topk, renormalize, bias_ptr, stream);
     } else {
         TORCH_CHECK(topk_indices.scalar_type() == at::ScalarType::Long);
         vllm::moe::topkGatingSoftmaxKernelLauncher<int64_t, ComputeType>(
@@ -668,7 +689,7 @@ void dispatch_topk_softmax_launch(
             topk_indices.data_ptr<int64_t>(),
             token_expert_indices.data_ptr<int>(),
             softmax_workspace.data_ptr<float>(),
-            num_tokens, num_experts, topk, renormalize, stream);
+            num_tokens, num_experts, topk, renormalize, bias_ptr, stream);
     }
 }
 
@@ -677,11 +698,22 @@ void topk_softmax(
     torch::Tensor& topk_indices,                // [num_tokens, topk]
     torch::Tensor& token_expert_indices,        // [num_tokens, topk]
     torch::Tensor& gating_output,               // [num_tokens, num_experts]
-    bool renormalize)
+    bool renormalize,
+    const std::optional<torch::Tensor>& bias)   // optional [num_experts] float32
 {
     const int num_experts = gating_output.size(-1);
     const auto num_tokens = gating_output.numel() / num_experts;
     const int topk = topk_weights.size(-1);
+
+    // Extract bias pointer (nullptr when no bias)
+    const float* bias_ptr = nullptr;
+    if (bias.has_value() && bias->defined()) {
+        TORCH_CHECK(bias->scalar_type() == at::ScalarType::Float,
+                    "bias must be float32, got ", bias->scalar_type());
+        TORCH_CHECK(bias->size(0) == num_experts,
+                    "bias size mismatch: ", bias->size(0), " vs num_experts=", num_experts);
+        bias_ptr = bias->data_ptr<float>();
+    }
 
     const bool is_pow_2 = (num_experts != 0) && ((num_experts & (num_experts - 1)) == 0);
     const bool needs_workspace = !is_pow_2 || num_experts > 256;
@@ -694,13 +726,13 @@ void topk_softmax(
 
     if (gating_output.scalar_type() == at::ScalarType::Float) {
         dispatch_topk_softmax_launch<float>(gating_output, topk_weights, topk_indices, 
-            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize, stream);
+            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize, bias_ptr, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::Half) {
         dispatch_topk_softmax_launch<__half>(gating_output, topk_weights, topk_indices, 
-            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize, stream);
+            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize, bias_ptr, stream);
     } else if (gating_output.scalar_type() == at::ScalarType::BFloat16) {
         dispatch_topk_softmax_launch<__nv_bfloat16>(gating_output, topk_weights, topk_indices, 
-            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize, stream);
+            token_expert_indices, softmax_workspace, num_tokens, num_experts, topk, renormalize, bias_ptr, stream);
     } else {
         TORCH_CHECK(false, "Unsupported gating_output data type: ", gating_output.scalar_type());
     }

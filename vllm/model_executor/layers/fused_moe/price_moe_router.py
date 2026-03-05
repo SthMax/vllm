@@ -28,6 +28,7 @@ Enable via environment variables:
     VLLM_PRICE_MOE_ALPHA=0.1
     VLLM_PRICE_MOE_EMA_DECAY=0.9
     VLLM_PRICE_MOE_USE_ORIGINAL_WEIGHTS=1
+    VLLM_PRICE_MOE_UPDATE_INTERVAL=1   # update EMA every N steps (1=every step)
 """
 
 from __future__ import annotations
@@ -101,9 +102,8 @@ class PriceMoERouter:
     * ``update_queue(topk_ids)`` — updates the EMA expert-load from the
       routing decisions.  Only called when ``α > 0``.
 
-    A standalone ``fused_topk_price`` function (following the
-    ``fused_topk_bias`` pattern) is provided in ``fused_moe.py`` for the
-    actual routing when ``α > 0``.
+    The bias is passed directly to ``fused_topk(…, bias=…)`` which feeds it
+    into the CUDA ``topk_softmax`` kernel (zero extra Python-side kernels).
     """
 
     def __init__(
@@ -115,6 +115,7 @@ class PriceMoERouter:
         use_original_weights: Optional[bool] = None,
         renormalize: bool = True,
         layer_name: Optional[str] = None,
+        update_interval: Optional[int] = None,
     ):
         self.global_num_experts = global_num_experts
         self.top_k = top_k
@@ -134,6 +135,10 @@ class PriceMoERouter:
             use_original_weights if use_original_weights is not None
             else _get_env_bool("VLLM_PRICE_MOE_USE_ORIGINAL_WEIGHTS", True)
         )
+        self.update_interval: int = (
+            update_interval if update_interval is not None
+            else int(os.environ.get("VLLM_PRICE_MOE_UPDATE_INTERVAL", "1"))
+        )
 
         # Expert-load state — lazily initialised on first forward to pick up
         # the correct CUDA device.
@@ -145,9 +150,10 @@ class PriceMoERouter:
 
         logger.info(
             "PriceMoERouter(v2) init: layer=%s  E=%d  k=%d  "
-            "α=%.4f  ρ=%.4f  orig_weights=%s",
+            "α=%.4f  ρ=%.4f  orig_weights=%s  update_interval=%d",
             layer_name, global_num_experts, top_k,
             self.alpha, 1.0 - self.ema_decay, self.use_original_weights,
+            self.update_interval,
         )
 
     # ---- thin hooks used by _select_experts ---------------------------------
@@ -171,7 +177,7 @@ class PriceMoERouter:
                 device=device,
             )
             # On first forward the load is all-zeros, so bias is all-zeros.
-            # We still return the tensor so the fused_topk_price path is
+            # We still return the tensor so the fused_topk bias path is
             # exercised (helps catch bugs), but the values have no effect.
 
         # Return pre-scaled bias:  bias_e = −α · q_e
@@ -184,8 +190,21 @@ class PriceMoERouter:
 
         Only meaningful when ``α > 0``.  The caller should skip this when
         ``get_expert_load_bias`` returned ``None``.
+
+        When ``update_interval > 1``, the EMA update is only performed
+        every N-th call to reduce kernel launch overhead.  The bias
+        returned by ``get_expert_load_bias`` stays stale between updates,
+        which is acceptable because EMA is inherently a smoothed estimate.
         """
+        # Always bump the forward counter (used for interval gating and
+        # monitoring).  This is a Python int — zero GPU overhead.
+        self._num_forwards += 1
+
         if self.alpha == 0.0 or self._expert_load is None:
+            return
+
+        # Skip this step if not on the update cadence.
+        if self.update_interval > 1 and self._num_forwards % self.update_interval != 0:
             return
 
         E = self.global_num_experts
@@ -204,7 +223,6 @@ class PriceMoERouter:
         )
 
         self._total_tokens_routed += int(topk_ids.shape[0])
-        self._num_forwards += 1
 
     # ---- monitoring / experiment helpers ------------------------------------
 

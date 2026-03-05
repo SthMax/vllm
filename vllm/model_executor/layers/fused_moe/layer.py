@@ -1623,6 +1623,7 @@ class FusedMoE(CustomOp):
         # softmax(logit − α·q) + topk in a single HBM pass.
         # When α=0, get_expert_load_bias returns None → logits untouched.
         price_moe_top_k = self.top_k
+        price_moe_bias = None
         if self._price_moe_router is not None:
             bias = self._price_moe_router.get_expert_load_bias(
                 router_logits.device
@@ -1632,7 +1633,11 @@ class FusedMoE(CustomOp):
                 self._price_moe_router, 'top_k', self.top_k
             )
             if bias is not None:
-                router_logits = router_logits + bias.unsqueeze(0)
+                # Pass bias to the fused CUDA kernel instead of Python-side add.
+                # The kernel applies bias to logits before softmax+topk in
+                # a single HBM pass, avoiding an extra kernel launch + (T,E)
+                # tensor allocation.
+                price_moe_bias = bias
 
         # Check if we should use a routing simulation strategy
         routing_strategy = envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
@@ -1670,6 +1675,7 @@ class FusedMoE(CustomOp):
                 topk=price_moe_top_k,
                 renormalize=self.renormalize,
                 indices_type=indices_type,
+                bias=price_moe_bias,
             )
         else:
             topk_weights, topk_ids = self.custom_routing_function(
